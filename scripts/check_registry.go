@@ -27,6 +27,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -174,20 +175,39 @@ func updatePackage(ctx context.Context, client *github.Client, rel string) (bool
 //
 // version is the tag a stable install checks out; commit is what the "commit"
 // install method follows, so it is deliberately ahead of the release.
+//
+// The tag has to stay in the family of the one the package already has. One
+// repository can release more than one thing: ghostty tags the terminal v1.4.0
+// and its libghostty-vt library vt-1.1.0, has no "latest release" to ask for,
+// and the tag list sorts vt-* above v* — so for five weeks the registry built
+// the library's tag as the terminal, and the terminal's own v1.4.0 never came.
 func latestRefs(ctx context.Context, client *github.Client, owner, repo, current string) (string, string, error) {
 	version := current
 
 	release, _, err := client.Repositories.GetLatestRelease(ctx, owner, repo)
-	if err == nil {
+	if err == nil && sameFamily(release.GetTagName(), current) {
 		version = release.GetTagName()
 	} else {
-		// Projects that tag without publishing releases still need a version.
-		tags, _, tagErr := client.Repositories.ListTags(ctx, owner, repo, nil)
-		if tagErr != nil {
-			return "", "", fmt.Errorf("no release and no tags: %v / %v", err, tagErr)
+		// No release, or a release of something else this repository ships:
+		// the newest tag of the package's own family. Projects that tag
+		// without publishing releases still need a version.
+		var names []string
+		opts := &github.ListOptions{PerPage: 100}
+		for page := 0; page < 3; page++ {
+			tags, resp, tagErr := client.Repositories.ListTags(ctx, owner, repo, opts)
+			if tagErr != nil {
+				return "", "", fmt.Errorf("no release and no tags: %v / %v", err, tagErr)
+			}
+			for _, t := range tags {
+				names = append(names, t.GetName())
+			}
+			if resp.NextPage == 0 {
+				break
+			}
+			opts.Page = resp.NextPage
 		}
-		if len(tags) > 0 {
-			version = tags[0].GetName()
+		if tag := newestTag(names, current); tag != "" {
+			version = tag
 		}
 	}
 
@@ -201,6 +221,75 @@ func latestRefs(ctx context.Context, client *github.Client, owner, repo, current
 	}
 
 	return version, commits[0].GetSHA(), nil
+}
+
+// plainTag is a release tag with nothing after its numbers: v1.4.0, vt-1.1.0,
+// 2.1, release-3. Its prefix is the family; -rc1, -beta and the like are not
+// releases.
+var plainTag = regexp.MustCompile(`^(\D*?)(\d+(?:\.\d+)*)$`)
+
+// sameFamily reports whether tag belongs with current: the same prefix in
+// front of the numbers. A current version that is not a plain tag — none yet,
+// or something like "nightly" — accepts anything, as before.
+func sameFamily(tag, current string) bool {
+	c := plainTag.FindStringSubmatch(current)
+	if c == nil {
+		return true
+	}
+	t := plainTag.FindStringSubmatch(tag)
+	return t != nil && t[1] == c[1]
+}
+
+// newestTag picks, among tags of current's family, the one with the highest
+// numbers — compared as numbers, so 1.10 is above 1.9. With no plain current
+// version it keeps the old rule: the first tag the API lists.
+func newestTag(tags []string, current string) string {
+	if plainTag.FindStringSubmatch(current) == nil {
+		if len(tags) > 0 {
+			return tags[0]
+		}
+		return ""
+	}
+	best, bestNums := "", []int(nil)
+	for _, tag := range tags {
+		if !sameFamily(tag, current) {
+			continue
+		}
+		nums := tagNumbers(tag)
+		if best == "" || compareNumbers(nums, bestNums) > 0 {
+			best, bestNums = tag, nums
+		}
+	}
+	return best
+}
+
+func tagNumbers(tag string) []int {
+	m := plainTag.FindStringSubmatch(tag)
+	var out []int
+	for _, part := range strings.Split(m[2], ".") {
+		n, _ := strconv.Atoi(part)
+		out = append(out, n)
+	}
+	return out
+}
+
+func compareNumbers(a, b []int) int {
+	for i := 0; i < max(len(a), len(b)); i++ {
+		var x, y int
+		if i < len(a) {
+			x = a[i]
+		}
+		if i < len(b) {
+			y = b[i]
+		}
+		if x != y {
+			if x > y {
+				return 1
+			}
+			return -1
+		}
+	}
+	return 0
 }
 
 // splitRepo pulls owner and repository out of a GitHub URL.

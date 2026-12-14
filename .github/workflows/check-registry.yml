@@ -8,7 +8,19 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # For the keepalive step below, and nothing else.
+      actions: write
     steps:
+      - name: Keep the schedule alive
+        # GitHub turns a scheduled workflow off after 60 days without activity
+        # in a public repository, and its own runs do not count: this one went
+        # quiet on 2026-12-10, state disabled_inactivity, two months after the
+        # last commit, with no failure to see. Enabling an already enabled
+        # workflow resets that clock. First, so that a later step failing does
+        # not take the keepalive with it.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/check-registry.yml/enable"
       - name: Checkout application repository
         uses: actions/checkout@v7
       - name: Set up Go
